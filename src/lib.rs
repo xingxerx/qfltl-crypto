@@ -22,6 +22,7 @@ use ml_kem::{
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 pub mod blast;
+pub mod keystore;
 
 use zeroize::{Zeroize, Zeroizing};
 

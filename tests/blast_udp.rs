@@ -45,7 +45,7 @@ fn blast_over_loopback_udp_survives_reorder_duplicates_and_forgery() {
         tx.send_to(&d, rx_addr).unwrap();
         tx.send_to(&d, rx_addr).unwrap();
     }
-    let mut forged = blast::seal_chunk(&s_chan, 0, &chunks[0]).unwrap();
+    let mut forged = blast::seal_chunk(&s_chan, 0, chunks[0]).unwrap();
     let last = forged.len() - 1;
     forged[last] ^= 0xFF;
     tx.send_to(&forged, rx_addr).unwrap();

@@ -11,3 +11,8 @@ hkdf.workspace = true
 sha2.workspace = true
 rand.workspace = true
 zeroize.workspace = true
+
+# Windows DPAPI for secrets at rest (src/keystore.rs). Same crate, version and
+# features as ductei-sync / ductei-mcp, so a combined build resolves to one copy.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
