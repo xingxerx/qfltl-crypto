@@ -471,6 +471,738 @@ pub fn open_ctrl(ch: &DatagramChannel, datagram: &[u8]) -> Option<Vec<u8>> {
     Some(p)
 }
 
+// ---------------------------------------------------------------------------
+// Repair: NACK (negative acknowledgement) rounds.
+// ---------------------------------------------------------------------------
+//
+//   S -> R : END round r      (r = 0 is the legacy "END_TRANSFER", so an old
+//                              receiver still acks it)
+//   R -> S : END_ACK          when every chunk is in, or
+//   R -> S : NACK parts       a bitmap of the chunks still missing, in windows
+//                              of NACK_WINDOW_BITS chunks (windows with nothing
+//                              missing are skipped)
+//   S      : resends exactly those chunks, then sends END round r + 1
+//
+// Nonces: control messages use counter CTRL_BASE + seq, and each direction has
+// its own key. Sender END uses seq 0 (round 0) or END_SEQ_BASE + r, so a round
+// always reuses its own seq for the same bytes. The receiver gives every new
+// NACK datagram a fresh seq from NACK_SEQ_BASE upward and re-sends a cached
+// datagram byte for byte, so no seq ever seals two different messages.
+// Re-sending a chunk reuses seal_chunk(idx) on the same bytes, which is the
+// same datagram again, not a new nonce use.
+
+/// Chunks covered by one NACK datagram (a 1 KiB bitmap, so a NACK stays well
+/// under a 1280-byte tunnel MTU after sealing).
+pub const NACK_WINDOW_BITS: usize = 8192;
+/// First seq a receiver uses for NACK datagrams (one fresh seq per datagram).
+pub const NACK_SEQ_BASE: u32 = 0x1000_0000;
+const END_SEQ_BASE: u32 = 0x2000_0000;
+/// Highest repair round the seq layout allows.
+pub const MAX_ROUND: u32 = u32::MAX - END_SEQ_BASE;
+const END_LEGACY: &[u8] = b"END_TRANSFER";
+const END_ROUND_TAG: &[u8] = b"ER";
+const NACK_TAG: &[u8] = b"NK";
+const NACK_HEADER: usize = 2 + 4 + 2 + 2 + 4 + 2;
+
+/// END for repair round `round` (0 = the first END after the initial send).
+pub fn seal_end(ch: &DatagramChannel, round: u32) -> Result<Vec<u8>, &'static str> {
+    if round == 0 {
+        return seal_ctrl(ch, 0, END_LEGACY);
+    }
+    if round > MAX_ROUND {
+        return Err("repair round out of range");
+    }
+    let mut p = Vec::with_capacity(6);
+    p.extend_from_slice(END_ROUND_TAG);
+    p.extend_from_slice(&round.to_be_bytes());
+    seal_ctrl(ch, END_SEQ_BASE + round, &p)
+}
+
+/// The round an opened control label ends, if it is an END.
+pub fn parse_end(label: &[u8]) -> Option<u32> {
+    if label == END_LEGACY {
+        return Some(0);
+    }
+    if label.len() == 6 && &label[..2] == END_ROUND_TAG {
+        let r = u32::from_be_bytes(label[2..6].try_into().ok()?);
+        return (r >= 1 && r <= MAX_ROUND).then_some(r);
+    }
+    None
+}
+
+/// One NACK datagram: which chunks in `[base, base + nbits)` are still missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NackPart {
+    pub round: u32,
+    pub part: u16,
+    pub parts: u16,
+    pub base: u32,
+    pub nbits: u16,
+    /// Bit i set = chunk base + i is missing.
+    pub bitmap: Vec<u8>,
+}
+
+impl NackPart {
+    pub fn missing(&self) -> impl Iterator<Item = u64> + '_ {
+        (0..self.nbits as usize)
+            .filter(|i| (self.bitmap[i / 8] >> (i % 8)) & 1 == 1)
+            .map(|i| self.base as u64 + i as u64)
+    }
+}
+
+/// NACK plaintexts for round `round`: every chunk below `n_chunks` whose bit is
+/// clear in `seen` (bit i of word i / 64 = chunk i received). Empty when
+/// nothing is missing. Errors if the file has more chunks than the format holds.
+pub fn nack_payloads(seen: &[u64], n_chunks: usize, round: u32) -> Result<Vec<Vec<u8>>, &'static str> {
+    if n_chunks > u32::MAX as usize || seen.len() * 64 < n_chunks {
+        return Err("chunk count out of range for a NACK");
+    }
+    let got = |i: usize| (seen[i / 64] >> (i % 64)) & 1 == 1;
+    let mut windows: Vec<(u32, u16, Vec<u8>)> = Vec::new();
+    let mut base = 0usize;
+    while base < n_chunks {
+        let nbits = NACK_WINDOW_BITS.min(n_chunks - base);
+        let mut bitmap = vec![0u8; nbits.div_ceil(8)];
+        let mut any = false;
+        for i in 0..nbits {
+            if !got(base + i) {
+                bitmap[i / 8] |= 1 << (i % 8);
+                any = true;
+            }
+        }
+        if any {
+            windows.push((base as u32, nbits as u16, bitmap));
+        }
+        base += nbits;
+    }
+    let parts = u16::try_from(windows.len()).map_err(|_| "too many NACK windows")?;
+    Ok(windows
+        .into_iter()
+        .enumerate()
+        .map(|(part, (base, nbits, bitmap))| {
+            let mut p = Vec::with_capacity(NACK_HEADER + bitmap.len());
+            p.extend_from_slice(NACK_TAG);
+            p.extend_from_slice(&round.to_be_bytes());
+            p.extend_from_slice(&(part as u16).to_be_bytes());
+            p.extend_from_slice(&parts.to_be_bytes());
+            p.extend_from_slice(&base.to_be_bytes());
+            p.extend_from_slice(&nbits.to_be_bytes());
+            p.extend_from_slice(&bitmap);
+            p
+        })
+        .collect())
+}
+
+/// Parse an opened control label as a NACK part. Anything malformed is `None`.
+pub fn parse_nack(label: &[u8]) -> Option<NackPart> {
+    if label.len() < NACK_HEADER || &label[..2] != NACK_TAG {
+        return None;
+    }
+    let round = u32::from_be_bytes(label[2..6].try_into().ok()?);
+    let part = u16::from_be_bytes(label[6..8].try_into().ok()?);
+    let parts = u16::from_be_bytes(label[8..10].try_into().ok()?);
+    let base = u32::from_be_bytes(label[10..14].try_into().ok()?);
+    let nbits = u16::from_be_bytes(label[14..16].try_into().ok()?);
+    let bitmap = label[NACK_HEADER..].to_vec();
+    if parts == 0
+        || part >= parts
+        || nbits == 0
+        || nbits as usize > NACK_WINDOW_BITS
+        || bitmap.len() != (nbits as usize).div_ceil(8)
+        || base.checked_add(nbits as u32).is_none()
+    {
+        return None;
+    }
+    Some(NackPart { round, part, parts, base, nbits, bitmap })
+}
+
+// ---------------------------------------------------------------------------
+// Rate feedback and verified completion (receiver -> sender).
+// ---------------------------------------------------------------------------
+//
+//   R -> S : PROGRESS n     during the first pass, about every 100 ms: how many
+//                           distinct chunks have arrived so far. The sender
+//                           compares that delivery rate with its send rate and
+//                           slows down or speeds up mid-transfer.
+//   R -> S : END_OK n       sent next to END_ACK when every chunk is in. An old
+//                           receiver only sends END_ACK, and some old builds
+//                           send it with chunks missing, so a sender that never
+//                           gets END_OK reports the transfer as unverified.
+//
+// Nonces (receiver direction): META_ACK seq 0, END_ACK seq 1, END_OK seq 2
+// (sealed once and re-sent byte for byte), PROGRESS one fresh seq per datagram
+// from PROGRESS_SEQ_BASE up to (not into) NACK_SEQ_BASE.
+
+/// First seq a receiver uses for PROGRESS datagrams.
+pub const PROGRESS_SEQ_BASE: u32 = 0x0100_0000;
+/// Seq of the receiver's END_OK.
+pub const END_OK_SEQ: u32 = 2;
+const PROGRESS_TAG: &[u8] = b"PG";
+const END_OK_TAG: &[u8] = b"OK";
+
+fn tagged_u64(tag: &[u8], v: u64) -> Vec<u8> {
+    let mut p = Vec::with_capacity(10);
+    p.extend_from_slice(tag);
+    p.extend_from_slice(&v.to_be_bytes());
+    p
+}
+
+fn parse_tagged_u64(tag: &[u8], label: &[u8]) -> Option<u64> {
+    if label.len() != 10 || &label[..2] != tag {
+        return None;
+    }
+    Some(u64::from_be_bytes(label[2..10].try_into().ok()?))
+}
+
+/// PROGRESS for `seq` (must be in `PROGRESS_SEQ_BASE..NACK_SEQ_BASE`, fresh each time).
+pub fn seal_progress(ch: &DatagramChannel, seq: u32, received_chunks: u64) -> Result<Vec<u8>, &'static str> {
+    if !(PROGRESS_SEQ_BASE..NACK_SEQ_BASE).contains(&seq) {
+        return Err("progress seq out of range");
+    }
+    seal_ctrl(ch, seq, &tagged_u64(PROGRESS_TAG, received_chunks))
+}
+
+/// Distinct chunks received so far, if an opened control label is a PROGRESS.
+pub fn parse_progress(label: &[u8]) -> Option<u64> {
+    parse_tagged_u64(PROGRESS_TAG, label)
+}
+
+/// END_OK: the receiver holds all `n_chunks` chunks.
+pub fn seal_end_ok(ch: &DatagramChannel, n_chunks: u64) -> Result<Vec<u8>, &'static str> {
+    seal_ctrl(ch, END_OK_SEQ, &tagged_u64(END_OK_TAG, n_chunks))
+}
+
+/// The chunk count an opened control label confirms, if it is an END_OK.
+pub fn parse_end_ok(label: &[u8]) -> Option<u64> {
+    parse_tagged_u64(END_OK_TAG, label)
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+
+    fn pair() -> (DatagramChannel, DatagramChannel) {
+        let kp = KemKeypair::generate();
+        let (msg, s) = sender_begin(&kp.public_bytes(), &kp.fingerprint()).unwrap();
+        (s, receiver_accept(&kp, &msg).unwrap())
+    }
+
+    #[test]
+    fn progress_round_trips_receiver_to_sender() {
+        let (s, r) = pair();
+        let d = seal_progress(&r, PROGRESS_SEQ_BASE + 7, 12_345).unwrap();
+        let label = open_ctrl(&s, &d).unwrap();
+        assert_eq!(parse_progress(&label), Some(12_345));
+        assert_eq!(parse_end_ok(&label), None);
+        assert_eq!(parse_nack(&label), None);
+        assert_eq!(parse_end(&label), None);
+    }
+
+    #[test]
+    fn progress_seq_must_stay_in_its_range() {
+        let (_, r) = pair();
+        assert!(seal_progress(&r, PROGRESS_SEQ_BASE - 1, 1).is_err());
+        assert!(seal_progress(&r, NACK_SEQ_BASE, 1).is_err());
+        assert!(seal_progress(&r, END_OK_SEQ, 1).is_err());
+    }
+
+    #[test]
+    fn end_ok_carries_the_chunk_count() {
+        let (s, r) = pair();
+        let d = seal_end_ok(&r, 8_738).unwrap();
+        let label = open_ctrl(&s, &d).unwrap();
+        assert_eq!(parse_end_ok(&label), Some(8_738));
+        assert_eq!(parse_progress(&label), None);
+        assert_ne!(label, b"END_ACK");
+    }
+
+    #[test]
+    fn malformed_labels_are_rejected() {
+        assert_eq!(parse_progress(b"PG"), None);
+        assert_eq!(parse_progress(b"PG123456789"), None);
+        assert_eq!(parse_end_ok(&b"OKxxxxxxxx"[..9]), None);
+        assert_eq!(parse_end_ok(b"END_ACK"), None);
+    }
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+
+    fn pair() -> (DatagramChannel, DatagramChannel) {
+        let kp = KemKeypair::generate();
+        let (msg, s) = sender_begin(&kp.public_bytes(), &kp.fingerprint()).unwrap();
+        (s, receiver_accept(&kp, &msg).unwrap())
+    }
+
+    fn seen_except(n: usize, missing: &[usize]) -> Vec<u64> {
+        let mut bits = vec![0u64; n.div_ceil(64)];
+        for i in (0..n).filter(|i| !missing.contains(i)) {
+            bits[i / 64] |= 1 << (i % 64);
+        }
+        bits
+    }
+
+    fn all_missing(payloads: &[Vec<u8>]) -> Vec<u64> {
+        payloads.iter().flat_map(|p| parse_nack(p).unwrap().missing().collect::<Vec<_>>()).collect()
+    }
+
+    #[test]
+    fn end_rounds_roundtrip_and_round_zero_is_the_legacy_label() {
+        let (s, r) = pair();
+        assert_eq!(open_ctrl(&r, &seal_end(&s, 0).unwrap()), Some(b"END_TRANSFER".to_vec()));
+        for round in [0u32, 1, 2, 77, MAX_ROUND] {
+            let label = open_ctrl(&r, &seal_end(&s, round).unwrap()).unwrap();
+            assert_eq!(parse_end(&label), Some(round));
+        }
+        assert!(seal_end(&s, MAX_ROUND + 1).is_err());
+        assert_eq!(parse_end(b"END_ACK"), None);
+        assert_eq!(parse_end(b"ER\0\0\0\0"), None); // round 0 only as the legacy label
+    }
+
+    #[test]
+    fn same_round_end_is_the_same_datagram() {
+        let (s, _r) = pair();
+        assert_eq!(seal_end(&s, 3).unwrap(), seal_end(&s, 3).unwrap());
+        assert_ne!(seal_end(&s, 3).unwrap(), seal_end(&s, 4).unwrap());
+    }
+
+    #[test]
+    fn nack_lists_exactly_the_missing_chunks_across_windows() {
+        let n = NACK_WINDOW_BITS * 2 + 100;
+        let missing = [0usize, 7, NACK_WINDOW_BITS - 1, NACK_WINDOW_BITS * 2 + 99];
+        let p = nack_payloads(&seen_except(n, &missing), n, 5).unwrap();
+        // Window 0 and window 2 have holes; window 1 has none and is skipped.
+        assert_eq!(p.len(), 2);
+        let parts: Vec<_> = p.iter().map(|x| parse_nack(x).unwrap()).collect();
+        assert!(parts.iter().all(|x| x.round == 5 && x.parts == 2));
+        assert_eq!(parts[0].part, 0);
+        assert_eq!(parts[1].base as usize, NACK_WINDOW_BITS * 2);
+        assert_eq!(parts[1].nbits, 100);
+        let got = all_missing(&p);
+        assert_eq!(got, missing.iter().map(|&i| i as u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn nothing_missing_means_no_nack() {
+        let n = 1000;
+        assert!(nack_payloads(&seen_except(n, &[]), n, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn everything_missing_is_bounded_by_windows() {
+        let n = NACK_WINDOW_BITS * 3;
+        let p = nack_payloads(&vec![0u64; n.div_ceil(64)], n, 1).unwrap();
+        assert_eq!(p.len(), 3);
+        assert_eq!(all_missing(&p).len(), n);
+    }
+
+    #[test]
+    fn sealed_nack_fits_a_tunnel_mtu_and_roundtrips() {
+        let (s, r) = pair();
+        let n = NACK_WINDOW_BITS;
+        let p = nack_payloads(&vec![0u64; n.div_ceil(64)], n, 2).unwrap();
+        let d = seal_ctrl(&r, NACK_SEQ_BASE, &p[0]).unwrap();
+        // 1280-byte MTU minus IPv6 (40) and UDP (8) headers.
+        assert!(d.len() <= 1232, "sealed NACK is {} bytes", d.len());
+        let back = parse_nack(&open_ctrl(&s, &d).unwrap()).unwrap();
+        assert_eq!(back.missing().count(), n);
+    }
+
+    #[test]
+    fn malformed_nacks_are_refused() {
+        let n = 20;
+        let p = nack_payloads(&seen_except(n, &[3]), n, 1).unwrap().remove(0);
+        assert!(parse_nack(&p).is_some());
+        assert!(parse_nack(&p[..p.len() - 1]).is_none()); // short bitmap
+        let mut bad = p.clone();
+        bad[6..8].copy_from_slice(&5u16.to_be_bytes()); // part >= parts
+        assert!(parse_nack(&bad).is_none());
+        let mut bad = p.clone();
+        bad[14..16].copy_from_slice(&0u16.to_be_bytes()); // zero bits
+        assert!(parse_nack(&bad).is_none());
+        let mut bad = p.clone();
+        bad[10..14].copy_from_slice(&u32::MAX.to_be_bytes()); // base overflows
+        assert!(parse_nack(&bad).is_none());
+        assert!(parse_nack(b"END_ACK").is_none());
+        assert!(nack_payloads(&[0u64; 1], 65, 0).is_err()); // bitmap shorter than the count
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated (mutual) handshake: cryptographic sender identity.
+// ---------------------------------------------------------------------------
+//
+//   S -> R : "AH" || sender fp (32) || ct1 = Encaps(receiver_pk)          1122 B
+//   R -> S : "AR" || ct2 = Encaps(sender_pk)                              1090 B
+//   key    = HKDF(salt = H(label | fp_r | fp_s | ct1 | ct2), ikm = ss1 | ss2)
+//
+// Only the real receiver can recover ss1 and only the holder of the pinned
+// sender key can recover ss2, so a channel that opens datagrams authenticates
+// the sender. The reply is smaller than the hello, so it is no amplifier. A
+// sender fingerprint that is not pinned gets a reply of the same shape made to
+// a throwaway key and no channel, so an outsider cannot tell a pinned
+// fingerprint from an unpinned one.
+//
+// Limits: no forward secrecy (ductei-sync's v3 adds an ephemeral key; datagram
+// size is why this does not), and the receiver learns the sender is genuine
+// only when the first datagram opens, not at the handshake.
+
+pub const AUTH_HELLO_TAG: &[u8] = b"AH";
+pub const AUTH_REPLY_TAG: &[u8] = b"AR";
+const KEM_CT_LEN: usize = CT_MSG_LEN - 2;
+pub const AUTH_HELLO_LEN: usize = 2 + 32 + KEM_CT_LEN;
+pub const AUTH_REPLY_LEN: usize = 2 + KEM_CT_LEN;
+const AUTH_LABEL: &[u8] = b"qfltl blast auth v1";
+
+/// Sender public keys a receiver accepts, pinned by fingerprint.
+#[derive(Default, Clone)]
+pub struct KnownSenders {
+    keys: Vec<([u8; 32], Vec<u8>)>,
+}
+
+impl KnownSenders {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pin a sender public key and return its fingerprint.
+    pub fn pin(&mut self, public: &[u8]) -> Result<[u8; 32], &'static str> {
+        if public.len() != PUBLIC_KEY_LEN {
+            return Err("sender public key has wrong length");
+        }
+        let fp = fingerprint(public);
+        if !self.keys.iter().any(|(f, _)| *f == fp) {
+            self.keys.push((fp, public.to_vec()));
+        }
+        Ok(fp)
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    fn get(&self, fp: &[u8; 32]) -> Option<&[u8]> {
+        self.keys.iter().find(|(f, _)| f == fp).map(|(_, k)| k.as_slice())
+    }
+}
+
+/// Read every `*.pub` ML-KEM-768 public key in `dir` into a pin list. Files of
+/// the wrong size are skipped. Re-read per handshake so a new pin needs no
+/// restart.
+pub fn load_sender_keys(dir: &Path) -> io::Result<KnownSenders> {
+    let mut known = KnownSenders::new();
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        if p.extension().is_some_and(|x| x == "pub") {
+            let bytes = fs::read(&p)?;
+            if bytes.len() == PUBLIC_KEY_LEN {
+                let _ = known.pin(&bytes);
+            }
+        }
+    }
+    Ok(known)
+}
+
+/// Write the public key next to an identity seed as `<seed file name>.pub`, so
+/// it can be handed to the peer that has to pin it. Returns the path.
+pub fn publish_public_key(kp: &KemKeypair, seed_path: &Path) -> io::Result<PathBuf> {
+    let mut name = seed_path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "identity path has no file name"))?
+        .to_os_string();
+    name.push(".pub");
+    let out = seed_path.with_file_name(name);
+    let public = kp.public_bytes();
+    if fs::read(&out).map(|cur| cur == public).unwrap_or(false) {
+        return Ok(out);
+    }
+    fs::write(&out, &public)?;
+    Ok(out)
+}
+
+/// `%LOCALAPPDATA%\QFLTL\<file>` (or `$HOME/QFLTL/<file>`), the default home of
+/// an identity seed.
+pub fn default_identity_path(file: &str) -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    Path::new(&base).join("QFLTL").join(file)
+}
+/// Sender state between sending the hello and receiving the reply.
+pub struct AuthPending {
+    ss1: zeroize::Zeroizing<[u8; 32]>,
+    ct1: Vec<u8>,
+    fp_r: [u8; 32],
+    fp_s: [u8; 32],
+}
+
+/// Receiver result: always a reply to send; a channel only for a pinned sender.
+pub struct AuthAccept {
+    pub reply: Vec<u8>,
+    pub channel: Option<DatagramChannel>,
+}
+
+fn auth_channel(
+    role: Role,
+    ss1: &[u8; 32],
+    ss2: &[u8; 32],
+    fp_r: &[u8; 32],
+    fp_s: &[u8; 32],
+    ct1: &[u8],
+    ct2: &[u8],
+) -> Result<DatagramChannel, &'static str> {
+    let mut ikm = zeroize::Zeroizing::new([0u8; 64]);
+    ikm[..32].copy_from_slice(ss1);
+    ikm[32..].copy_from_slice(ss2);
+    let mut transcript = Vec::with_capacity(AUTH_LABEL.len() + 64 + ct1.len() + ct2.len());
+    transcript.extend_from_slice(AUTH_LABEL);
+    transcript.extend_from_slice(fp_r);
+    transcript.extend_from_slice(fp_s);
+    transcript.extend_from_slice(ct1);
+    transcript.extend_from_slice(ct2);
+    DatagramChannel::from_secret(role, &ikm[..], &transcript)
+}
+
+/// Sender: check the receiver against its pinned fingerprint and build the hello.
+pub fn auth_sender_begin(
+    sender: &KemKeypair,
+    receiver_pub: &[u8],
+    pinned_receiver_fp: &[u8; 32],
+) -> Result<(Vec<u8>, AuthPending), &'static str> {
+    if receiver_pub.len() != PUBLIC_KEY_LEN {
+        return Err("receiver public key has wrong length");
+    }
+    let fp_r = fingerprint(receiver_pub);
+    if &fp_r != pinned_receiver_fp {
+        return Err("receiver public key does not match the pinned fingerprint");
+    }
+    let (ct1, ss1) = encapsulate(receiver_pub)?;
+    let fp_s = sender.fingerprint();
+    let mut hello = Vec::with_capacity(AUTH_HELLO_LEN);
+    hello.extend_from_slice(AUTH_HELLO_TAG);
+    hello.extend_from_slice(&fp_s);
+    hello.extend_from_slice(&ct1);
+    Ok((hello, AuthPending { ss1, ct1, fp_r, fp_s }))
+}
+
+/// Receiver: answer a hello. A malformed hello is an error with no reply; a
+/// well-formed one always gets a reply of the same shape.
+pub fn auth_receiver_accept(
+    receiver: &KemKeypair,
+    known: &KnownSenders,
+    hello: &[u8],
+) -> Result<AuthAccept, &'static str> {
+    if hello.len() != AUTH_HELLO_LEN || &hello[..2] != AUTH_HELLO_TAG {
+        return Err("not an authenticated handshake hello");
+    }
+    let mut fp_s = [0u8; 32];
+    fp_s.copy_from_slice(&hello[2..34]);
+    let ct1 = &hello[34..];
+    let ss1 = receiver.decapsulate(ct1)?;
+    // Always make a throwaway key so a pinned and an unpinned fingerprint cost
+    // the same.
+    let throwaway = KemKeypair::generate().public_bytes();
+    let pinned = known.get(&fp_s);
+    let target: &[u8] = pinned.unwrap_or(&throwaway);
+    let (ct2, ss2) = encapsulate(target)?;
+    let mut reply = Vec::with_capacity(AUTH_REPLY_LEN);
+    reply.extend_from_slice(AUTH_REPLY_TAG);
+    reply.extend_from_slice(&ct2);
+    let channel = match pinned {
+        Some(_) => Some(auth_channel(
+            Role::Server,
+            &ss1,
+            &ss2,
+            &receiver.fingerprint(),
+            &fp_s,
+            ct1,
+            &ct2,
+        )?),
+        None => None,
+    };
+    Ok(AuthAccept { reply, channel })
+}
+
+/// Sender: finish with the receiver's reply. If the receiver does not have this
+/// sender pinned, the channel built here will not open anything the receiver
+/// sends, and nothing the sender seals will open at the receiver.
+pub fn auth_sender_finish(
+    pending: AuthPending,
+    sender: &KemKeypair,
+    reply: &[u8],
+) -> Result<DatagramChannel, &'static str> {
+    if reply.len() != AUTH_REPLY_LEN || &reply[..2] != AUTH_REPLY_TAG {
+        return Err("not an authenticated handshake reply");
+    }
+    let ct2 = &reply[2..];
+    let ss2 = sender.decapsulate(ct2)?;
+    auth_channel(
+        Role::Client,
+        &pending.ss1,
+        &ss2,
+        &pending.fp_r,
+        &pending.fp_s,
+        &pending.ct1,
+        ct2,
+    )
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    struct World {
+        rx: KemKeypair,
+        tx: KemKeypair,
+        known: KnownSenders,
+    }
+
+    fn world() -> World {
+        let rx = KemKeypair::generate();
+        let tx = KemKeypair::generate();
+        let mut known = KnownSenders::new();
+        known.pin(&tx.public_bytes()).unwrap();
+        World { rx, tx, known }
+    }
+
+    fn handshake(w: &World) -> (DatagramChannel, DatagramChannel) {
+        let (hello, pending) =
+            auth_sender_begin(&w.tx, &w.rx.public_bytes(), &w.rx.fingerprint()).unwrap();
+        assert_eq!(hello.len(), AUTH_HELLO_LEN);
+        let acc = auth_receiver_accept(&w.rx, &w.known, &hello).unwrap();
+        assert_eq!(acc.reply.len(), AUTH_REPLY_LEN);
+        let rx_ch = acc.channel.expect("pinned sender gets a channel");
+        let tx_ch = auth_sender_finish(pending, &w.tx, &acc.reply).unwrap();
+        (tx_ch, rx_ch)
+    }
+
+    #[test]
+    fn pinned_sender_and_receiver_talk_both_ways() {
+        let w = world();
+        let (tx, rx) = handshake(&w);
+        let d = seal_chunk(&tx, 7, b"hello receiver").unwrap();
+        assert_eq!(open_chunk(&rx, &d), Some((7, b"hello receiver".to_vec())));
+        let c = seal_ctrl(&rx, 1, b"ack").unwrap();
+        assert_eq!(open_ctrl(&tx, &c), Some(b"ack".to_vec()));
+    }
+
+    #[test]
+    fn unpinned_sender_gets_a_same_shape_reply_and_no_channel() {
+        let w = world();
+        let stranger = KemKeypair::generate();
+        let (hello, _p) =
+            auth_sender_begin(&stranger, &w.rx.public_bytes(), &w.rx.fingerprint()).unwrap();
+        let acc = auth_receiver_accept(&w.rx, &w.known, &hello).unwrap();
+        assert_eq!(acc.reply.len(), AUTH_REPLY_LEN);
+        assert!(acc.channel.is_none());
+    }
+
+    #[test]
+    fn impostor_claiming_a_pinned_fingerprint_cannot_open_or_forge() {
+        let w = world();
+        let attacker = KemKeypair::generate();
+        // Attacker builds a hello that claims the pinned sender's fingerprint.
+        let (mut hello, pending) =
+            auth_sender_begin(&attacker, &w.rx.public_bytes(), &w.rx.fingerprint()).unwrap();
+        hello[2..34].copy_from_slice(&w.tx.fingerprint());
+        let acc = auth_receiver_accept(&w.rx, &w.known, &hello).unwrap();
+        let rx_ch = acc.channel.expect("receiver believes the fingerprint");
+        // The attacker cannot decapsulate ct2, so its channel does not match.
+        let atk_ch = auth_sender_finish(pending, &attacker, &acc.reply).unwrap();
+        let forged = seal_chunk(&atk_ch, 0, b"forged").unwrap();
+        assert!(open_chunk(&rx_ch, &forged).is_none());
+        let from_rx = seal_ctrl(&rx_ch, 1, b"secret").unwrap();
+        assert!(open_ctrl(&atk_ch, &from_rx).is_none());
+    }
+
+    #[test]
+    fn replayed_hello_does_not_reopen_old_traffic() {
+        let w = world();
+        let (hello, pending) =
+            auth_sender_begin(&w.tx, &w.rx.public_bytes(), &w.rx.fingerprint()).unwrap();
+        let first = auth_receiver_accept(&w.rx, &w.known, &hello).unwrap();
+        let tx_ch = auth_sender_finish(pending, &w.tx, &first.reply).unwrap();
+        let old = seal_chunk(&tx_ch, 1, b"first session").unwrap();
+        let replay = auth_receiver_accept(&w.rx, &w.known, &hello).unwrap();
+        assert_ne!(first.reply, replay.reply);
+        assert!(open_chunk(&replay.channel.unwrap(), &old).is_none());
+    }
+
+    #[test]
+    fn tampered_reply_leaves_a_channel_that_opens_nothing() {
+        let w = world();
+        let (hello, pending) =
+            auth_sender_begin(&w.tx, &w.rx.public_bytes(), &w.rx.fingerprint()).unwrap();
+        let acc = auth_receiver_accept(&w.rx, &w.known, &hello).unwrap();
+        let mut bad = acc.reply.clone();
+        bad[100] ^= 0x01;
+        let tx_ch = auth_sender_finish(pending, &w.tx, &bad).unwrap();
+        let d = seal_chunk(&tx_ch, 0, b"x").unwrap();
+        assert!(open_chunk(&acc.channel.unwrap(), &d).is_none());
+    }
+
+    #[test]
+    fn wrong_receiver_pin_and_malformed_messages_are_refused() {
+        let w = world();
+        assert!(auth_sender_begin(&w.tx, &w.rx.public_bytes(), &[0u8; 32]).is_err());
+        assert!(auth_receiver_accept(&w.rx, &w.known, &[1, 2, 3]).is_err());
+        let (hello, pending) =
+            auth_sender_begin(&w.tx, &w.rx.public_bytes(), &w.rx.fingerprint()).unwrap();
+        let mut wrong_tag = hello.clone();
+        wrong_tag[0] = b'X';
+        assert!(auth_receiver_accept(&w.rx, &w.known, &wrong_tag).is_err());
+        assert!(auth_sender_finish(pending, &w.tx, &[0u8; 5]).is_err());
+    }
+
+    // The reply must stay smaller than the hello so the receiver is no amplifier.
+    const _: () = assert!(AUTH_REPLY_LEN < AUTH_HELLO_LEN);
+
+    #[test]
+    fn sender_keys_load_from_a_folder_and_junk_is_skipped() {
+        let dir = std::env::temp_dir().join(format!("qfltl-auth-keys-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = KemKeypair::generate();
+        let b = KemKeypair::generate();
+        fs::write(dir.join("a.pub"), a.public_bytes()).unwrap();
+        fs::write(dir.join("b.seed.pub"), b.public_bytes()).unwrap();
+        fs::write(dir.join("junk.pub"), [1u8, 2, 3]).unwrap();
+        fs::write(dir.join("notes.txt"), b"ignore me").unwrap();
+        let known = load_sender_keys(&dir).unwrap();
+        assert_eq!(known.len(), 2);
+        assert!(load_sender_keys(&dir.join("missing")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_public_key_writes_beside_the_seed_and_is_stable() {
+        let dir = std::env::temp_dir().join(format!("qfltl-auth-pub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let kp = KemKeypair::generate();
+        let seed = dir.join("sender.identity.seed");
+        let out = publish_public_key(&kp, &seed).unwrap();
+        assert_eq!(out.file_name().unwrap(), "sender.identity.seed.pub");
+        assert_eq!(fs::read(&out).unwrap(), kp.public_bytes());
+        assert_eq!(publish_public_key(&kp, &seed).unwrap(), out);
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn pinning_is_idempotent_and_checks_length() {
+        let mut k = KnownSenders::new();
+        let tx = KemKeypair::generate();
+        let a = k.pin(&tx.public_bytes()).unwrap();
+        let b = k.pin(&tx.public_bytes()).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(k.len(), 1);
+        assert!(k.pin(&[0u8; 10]).is_err());
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

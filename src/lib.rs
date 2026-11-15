@@ -23,6 +23,7 @@ use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 pub mod blast;
 pub mod keystore;
+pub mod seedbackup;
 
 use zeroize::{Zeroize, Zeroizing};
 
