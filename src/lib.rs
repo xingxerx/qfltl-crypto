@@ -3,8 +3,14 @@
 //! Key encapsulation is ML-KEM-768 (NIST FIPS 203) via the maintained
 //! RustCrypto `ml-kem` crate. The Kyber-768 shared secret is run through
 //! HKDF-SHA256 (domain-separated) to derive the AES-256-GCM key rather than
-//! being used raw, and the symmetric layer is AES-256-GCM with a random
-//! 96-bit nonce per message.
+//! being used raw, and the symmetric layer is AES-256-GCM.
+//!
+//! Nonces: [`SecureChannel`] and [`DatagramChannel`] use a counter, so a nonce
+//! can never repeat under a key. The older [`QuantumSession`] uses a random
+//! 96-bit nonce per message and therefore stops encrypting after
+//! [`MAX_RANDOM_NONCE_MESSAGES`] messages under one key (the NIST SP 800-38D
+//! limit for random nonces). Use it for one-shot keys (a sealed file) and use
+//! the channels for anything long-lived.
 //!
 //! This replaced the unmaintained `pqc_kyber` crate (KyberSlash timing flaw,
 //! RUSTSEC-2023-0079) for the session path. The wire format of
@@ -21,9 +27,12 @@ use ml_kem::{
 };
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU64, Ordering};
 pub mod blast;
 pub mod keystore;
 pub mod seedbackup;
+pub mod seal;
+pub mod seal2;
 
 use zeroize::{Zeroize, Zeroizing};
 
@@ -157,10 +166,21 @@ pub fn encapsulate(peer_public: &[u8]) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>),
     Ok((ct.to_vec(), out))
 }
 
+/// Most messages one [`QuantumSession`] key may encrypt. With random 96-bit
+/// nonces, NIST SP 800-38D allows at most 2^32 encryptions per key before the
+/// chance of two messages sharing a nonce stops being negligible, and a shared
+/// nonce under AES-GCM exposes both messages and the authentication key.
+pub const MAX_RANDOM_NONCE_MESSAGES: u64 = 1 << 32;
+
 /// An established symmetric session: a derived AES-256-GCM key over one
 /// KEM handshake. One handshake per connection; the key is wiped on drop.
+///
+/// Nonces are random, so the session counts what it encrypts and refuses to go
+/// past [`MAX_RANDOM_NONCE_MESSAGES`]. For a long-lived link use
+/// [`SecureChannel`] (counter nonces, one key per direction) instead.
 pub struct QuantumSession {
     aes_key: [u8; 32],
+    encrypted: AtomicU64,
 }
 
 impl Drop for QuantumSession {
@@ -185,7 +205,7 @@ impl QuantumSession {
     /// Build a session from an already-agreed raw KEM shared secret.
     pub fn from_shared_secret(shared_secret: &[u8]) -> Result<Self, &'static str> {
         let aes_key = derive_key(shared_secret)?;
-        Ok(Self { aes_key })
+        Ok(Self { aes_key, encrypted: AtomicU64::new(0) })
     }
 
     /// Mutually authenticated session: combine the secret the client
@@ -215,12 +235,20 @@ impl QuantumSession {
         let mut aes_key = [0u8; 32];
         hk.expand(b"qfltl ductei-sync aead v2", &mut aes_key)
             .map_err(|_| "hkdf expand failed")?;
-        Ok(Self { aes_key })
+        Ok(Self { aes_key, encrypted: AtomicU64::new(0) })
     }
 
     /// Encrypt a payload with a fresh random nonce. Returns an error instead of
     /// panicking so a malformed input cannot take down a serve loop.
     pub fn encrypt_payload(&self, data: &[u8]) -> Result<EncryptedPayload, &'static str> {
+        // Claim a slot first, and never hand it back: a failed encryption still
+        // counts, so the total can only be over-counted, never under-counted.
+        let claimed = self.encrypted.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n < MAX_RANDOM_NONCE_MESSAGES).then_some(n + 1)
+        });
+        if claimed.is_err() {
+            return Err("random-nonce limit reached for this key (2^32 messages); start a new session");
+        }
         let key = Key::<Aes256Gcm>::from_slice(&self.aes_key);
         let cipher = Aes256Gcm::new(key);
 
@@ -509,6 +537,21 @@ mod tests {
             .decrypt_payload(&EncryptedPayload::from_bytes(&enc.to_bytes()).unwrap())
             .expect("decrypt");
         assert_eq!(&dec, msg);
+    }
+
+    #[test]
+    fn session_refuses_to_encrypt_past_the_random_nonce_limit() {
+        let s = QuantumSession::from_shared_secret(&[9u8; 32]).unwrap();
+        s.encrypted.store(MAX_RANDOM_NONCE_MESSAGES - 1, Ordering::SeqCst);
+        // The last allowed message still works and still decrypts.
+        let last = s.encrypt_payload(b"last").unwrap();
+        assert_eq!(s.decrypt_payload(&last).unwrap(), b"last");
+        // The next one is refused, and stays refused.
+        assert!(s.encrypt_payload(b"over").is_err());
+        assert!(s.encrypt_payload(b"over").is_err());
+        assert_eq!(s.encrypted.load(Ordering::SeqCst), MAX_RANDOM_NONCE_MESSAGES);
+        // Decrypting is not limited.
+        assert_eq!(s.decrypt_payload(&last).unwrap(), b"last");
     }
 
     #[test]

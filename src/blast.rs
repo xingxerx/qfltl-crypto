@@ -847,6 +847,14 @@ mod repair_tests {
 // Limits: no forward secrecy (ductei-sync's v3 adds an ephemeral key; datagram
 // size is why this does not), and the receiver learns the sender is genuine
 // only when the first datagram opens, not at the handshake.
+//
+// Link pre-shared key (optional third secret): a 32-byte key carried between
+// the two machines by hand. When one is configured it is mixed into the key
+// next to ss1 and ss2, so the session stays private even if ML-KEM itself were
+// broken, as long as the pre-shared key stays secret. Nothing about it goes on
+// the wire. A side that has one configured never falls back to a session
+// without it: if only one side has the key, or the two keys differ, the two
+// ends derive different session keys and no datagram opens.
 
 pub const AUTH_HELLO_TAG: &[u8] = b"AH";
 pub const AUTH_REPLY_TAG: &[u8] = b"AR";
@@ -854,6 +862,43 @@ const KEM_CT_LEN: usize = CT_MSG_LEN - 2;
 pub const AUTH_HELLO_LEN: usize = 2 + 32 + KEM_CT_LEN;
 pub const AUTH_REPLY_LEN: usize = 2 + KEM_CT_LEN;
 const AUTH_LABEL: &[u8] = b"qfltl blast auth v1";
+const AUTH_PSK_LABEL: &[u8] = b"qfltl blast auth v1 +psk";
+/// Length of a link pre-shared key.
+pub const LINK_PSK_LEN: usize = 32;
+/// Environment variable naming the file that holds the link pre-shared key.
+pub const LINK_PSK_ENV: &str = "QFLTL_LINK_PSK";
+
+/// A link pre-shared key, wiped when dropped.
+pub type LinkPsk = zeroize::Zeroizing<[u8; LINK_PSK_LEN]>;
+
+/// Read a link pre-shared key file (exactly 32 raw bytes, as written by
+/// `qfltl-seal pskgen`).
+pub fn load_link_psk(path: &Path) -> io::Result<LinkPsk> {
+    let raw = zeroize::Zeroizing::new(fs::read(path).map_err(|e| {
+        io::Error::new(e.kind(), format!("link pre-shared key {}: {e}", path.display()))
+    })?);
+    let key: [u8; LINK_PSK_LEN] = raw[..].try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "link pre-shared key {} must be exactly {LINK_PSK_LEN} bytes, it is {}",
+                path.display(),
+                raw.len()
+            ),
+        )
+    })?;
+    Ok(zeroize::Zeroizing::new(key))
+}
+
+/// The link pre-shared key named by `QFLTL_LINK_PSK`, or `None` when the
+/// variable is unset or empty. A set variable that cannot be read is an error,
+/// never a silent "no key".
+pub fn link_psk_from_env() -> io::Result<Option<LinkPsk>> {
+    match std::env::var(LINK_PSK_ENV) {
+        Ok(p) if !p.trim().is_empty() => load_link_psk(Path::new(p.trim())).map(Some),
+        _ => Ok(None),
+    }
+}
 
 /// Sender public keys a receiver accepts, pinned by fingerprint.
 #[derive(Default, Clone)]
@@ -955,17 +1000,28 @@ fn auth_channel(
     fp_s: &[u8; 32],
     ct1: &[u8],
     ct2: &[u8],
+    psk: Option<&[u8; LINK_PSK_LEN]>,
 ) -> Result<DatagramChannel, &'static str> {
-    let mut ikm = zeroize::Zeroizing::new([0u8; 64]);
+    // Without a pre-shared key the input is exactly what it always was, so
+    // existing links keep working. With one, the key is appended and the label
+    // changes, so a "with" and a "without" session can never match.
+    let mut ikm = zeroize::Zeroizing::new([0u8; 64 + LINK_PSK_LEN]);
     ikm[..32].copy_from_slice(ss1);
-    ikm[32..].copy_from_slice(ss2);
-    let mut transcript = Vec::with_capacity(AUTH_LABEL.len() + 64 + ct1.len() + ct2.len());
-    transcript.extend_from_slice(AUTH_LABEL);
+    ikm[32..64].copy_from_slice(ss2);
+    let (ikm_len, label) = match psk {
+        Some(p) => {
+            ikm[64..].copy_from_slice(p);
+            (64 + LINK_PSK_LEN, AUTH_PSK_LABEL)
+        }
+        None => (64, AUTH_LABEL),
+    };
+    let mut transcript = Vec::with_capacity(label.len() + 64 + ct1.len() + ct2.len());
+    transcript.extend_from_slice(label);
     transcript.extend_from_slice(fp_r);
     transcript.extend_from_slice(fp_s);
     transcript.extend_from_slice(ct1);
     transcript.extend_from_slice(ct2);
-    DatagramChannel::from_secret(role, &ikm[..], &transcript)
+    DatagramChannel::from_secret(role, &ikm[..ikm_len], &transcript)
 }
 
 /// Sender: check the receiver against its pinned fingerprint and build the hello.
@@ -997,6 +1053,16 @@ pub fn auth_receiver_accept(
     known: &KnownSenders,
     hello: &[u8],
 ) -> Result<AuthAccept, &'static str> {
+    auth_receiver_accept_psk(receiver, known, hello, None)
+}
+
+/// [`auth_receiver_accept`] with an optional link pre-shared key mixed in.
+pub fn auth_receiver_accept_psk(
+    receiver: &KemKeypair,
+    known: &KnownSenders,
+    hello: &[u8],
+    psk: Option<&[u8; LINK_PSK_LEN]>,
+) -> Result<AuthAccept, &'static str> {
     if hello.len() != AUTH_HELLO_LEN || &hello[..2] != AUTH_HELLO_TAG {
         return Err("not an authenticated handshake hello");
     }
@@ -1022,6 +1088,7 @@ pub fn auth_receiver_accept(
             &fp_s,
             ct1,
             &ct2,
+            psk,
         )?),
         None => None,
     };
@@ -1036,6 +1103,16 @@ pub fn auth_sender_finish(
     sender: &KemKeypair,
     reply: &[u8],
 ) -> Result<DatagramChannel, &'static str> {
+    auth_sender_finish_psk(pending, sender, reply, None)
+}
+
+/// [`auth_sender_finish`] with an optional link pre-shared key mixed in.
+pub fn auth_sender_finish_psk(
+    pending: AuthPending,
+    sender: &KemKeypair,
+    reply: &[u8],
+    psk: Option<&[u8; LINK_PSK_LEN]>,
+) -> Result<DatagramChannel, &'static str> {
     if reply.len() != AUTH_REPLY_LEN || &reply[..2] != AUTH_REPLY_TAG {
         return Err("not an authenticated handshake reply");
     }
@@ -1049,6 +1126,7 @@ pub fn auth_sender_finish(
         &pending.fp_s,
         &pending.ct1,
         ct2,
+        psk,
     )
 }
 
@@ -1079,6 +1157,59 @@ mod auth_tests {
         let rx_ch = acc.channel.expect("pinned sender gets a channel");
         let tx_ch = auth_sender_finish(pending, &w.tx, &acc.reply).unwrap();
         (tx_ch, rx_ch)
+    }
+
+    fn handshake_psk(
+        w: &World,
+        tx_psk: Option<&[u8; LINK_PSK_LEN]>,
+        rx_psk: Option<&[u8; LINK_PSK_LEN]>,
+    ) -> (DatagramChannel, DatagramChannel) {
+        let (hello, pending) =
+            auth_sender_begin(&w.tx, &w.rx.public_bytes(), &w.rx.fingerprint()).unwrap();
+        let acc = auth_receiver_accept_psk(&w.rx, &w.known, &hello, rx_psk).unwrap();
+        // The wire looks the same with or without a pre-shared key.
+        assert_eq!(acc.reply.len(), AUTH_REPLY_LEN);
+        let rx_ch = acc.channel.expect("pinned sender gets a channel");
+        (auth_sender_finish_psk(pending, &w.tx, &acc.reply, tx_psk).unwrap(), rx_ch)
+    }
+
+    #[test]
+    fn link_psk_must_match_on_both_ends() {
+        let w = world();
+        let (k, other) = ([0x42u8; LINK_PSK_LEN], [0x43u8; LINK_PSK_LEN]);
+        let talks = |tx: &DatagramChannel, rx: &DatagramChannel| {
+            let d = seal_chunk(tx, 1, b"data").unwrap();
+            let c = seal_ctrl(rx, 1, b"ack").unwrap();
+            (open_chunk(rx, &d).is_some(), open_ctrl(tx, &c).is_some())
+        };
+        let (tx, rx) = handshake_psk(&w, Some(&k), Some(&k));
+        assert_eq!(talks(&tx, &rx), (true, true));
+        // Sender has no key, receiver requires one: nothing opens either way.
+        let (tx, rx) = handshake_psk(&w, None, Some(&k));
+        assert_eq!(talks(&tx, &rx), (false, false));
+        // Sender has a key, receiver has none.
+        let (tx, rx) = handshake_psk(&w, Some(&k), None);
+        assert_eq!(talks(&tx, &rx), (false, false));
+        // Two different keys.
+        let (tx, rx) = handshake_psk(&w, Some(&k), Some(&other));
+        assert_eq!(talks(&tx, &rx), (false, false));
+        // No key on either side is the old handshake and still works.
+        let (tx, rx) = handshake_psk(&w, None, None);
+        assert_eq!(talks(&tx, &rx), (true, true));
+    }
+
+    #[test]
+    fn link_psk_file_must_be_exactly_32_bytes() {
+        let dir = std::env::temp_dir().join(format!("qfltl-psk-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (good, short) = (dir.join("good.psk"), dir.join("short.psk"));
+        std::fs::write(&good, [7u8; LINK_PSK_LEN]).unwrap();
+        std::fs::write(&short, [7u8; 31]).unwrap();
+        assert_eq!(&load_link_psk(&good).unwrap()[..], &[7u8; LINK_PSK_LEN]);
+        let e = load_link_psk(&short).unwrap_err().to_string();
+        assert!(e.contains("exactly 32 bytes") && e.contains("it is 31"), "{e}");
+        assert!(load_link_psk(&dir.join("missing.psk")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

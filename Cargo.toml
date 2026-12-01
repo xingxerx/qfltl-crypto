@@ -11,6 +11,8 @@ hkdf.workspace = true
 sha2.workspace = true
 rand.workspace = true
 zeroize.workspace = true
+# Classical leg of the triple seal (src/seal2.rs).
+x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 qfltl-it = { path = "../qfltl-it" }
 
 # Windows DPAPI for secrets at rest (src/keystore.rs). Same crate, version and
