@@ -29,6 +29,7 @@ use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 pub mod blast;
+pub mod blast_hybrid;
 pub mod keystore;
 pub mod seedbackup;
 pub mod seal;
@@ -352,6 +353,43 @@ impl SecureChannel {
         })
     }
 
+    /// Channel for a hybrid (X25519 + ML-KEM-1024) handshake such as
+    /// ductei-sync v4: every secret, in protocol order, then the link
+    /// pre-shared key if there is one, through HKDF-SHA384 (the triple seal's
+    /// combiner, [`seal2`]) with a salt over `label`, a pre-shared-key flag and
+    /// every `transcript` part. Both ends must pass the same values.
+    pub fn from_hybrid(
+        role: Role,
+        label: &[u8],
+        transcript: &[&[u8]],
+        secrets: &[&[u8; 32]],
+        psk: Option<&[u8; 32]>,
+    ) -> Result<Self, &'static str> {
+        if secrets.is_empty() {
+            return Err("no handshake secrets");
+        }
+        let flag = [u8::from(psk.is_some())];
+        let mut salt_parts: Vec<&[u8]> = vec![&flag];
+        salt_parts.extend_from_slice(transcript);
+        let mut ikm: Vec<&[u8]> = secrets.iter().map(|s| &s[..]).collect();
+        if let Some(p) = psk {
+            ikm.push(&p[..]);
+        }
+        let mut c2s = Zeroizing::new([0u8; 32]);
+        let mut s2c = Zeroizing::new([0u8; 32]);
+        seal2::hkdf384(
+            label,
+            &salt_parts,
+            &ikm,
+            &mut [(b"qfltl hybrid stream c2s", &mut c2s[..]), (b"qfltl hybrid stream s2c", &mut s2c[..])],
+        )?;
+        let (send_key, recv_key) = match role {
+            Role::Client => (c2s, s2c),
+            Role::Server => (s2c, c2s),
+        };
+        Ok(Self { send_key, recv_key, send_seq: 0, recv_seq: 0 })
+    }
+
     /// Encrypt one record. Output is ciphertext plus 16-byte tag.
     pub fn seal(&mut self, data: &[u8]) -> Result<Vec<u8>, &'static str> {
         if self.send_seq == u64::MAX {
@@ -419,6 +457,17 @@ impl DatagramChannel {
             Role::Server => (s2c, c2s),
         };
         Ok(Self { send_key, recv_key })
+    }
+
+    /// Channel from two directional keys a handshake already derived
+    /// (client-to-server, server-to-client). Used by the blast hybrid
+    /// handshake, which derives them with HKDF-SHA384.
+    pub(crate) fn from_keys(role: Role, c2s: Zeroizing<[u8; 32]>, s2c: Zeroizing<[u8; 32]>) -> Self {
+        let (send_key, recv_key) = match role {
+            Role::Client => (c2s, s2c),
+            Role::Server => (s2c, c2s),
+        };
+        Self { send_key, recv_key }
     }
 
     /// Seal one datagram: `[8-byte BE counter][ciphertext + 16-byte tag]`.

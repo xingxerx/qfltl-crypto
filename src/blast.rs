@@ -1,22 +1,31 @@
 //! Encrypted datagram protocol for the QFLTL "blast" UDP file transfer.
 //!
-//! Replaces the old plaintext blast path, which threw away the ML-KEM
-//! ciphertext and sent files in the clear. Now:
+//! The blast tools (receiver, shred, Mission Control) now open every session
+//! with handshake v2 in [`crate::blast_hybrid`]: X25519 + ML-KEM-1024 every
+//! time, split into fragments that fit a 1232-byte tunnel datagram, with the
+//! link pre-shared key (`QFLTL_LINK_PSK`) mixed in when a link has one and
+//! cryptographic sender identity when the receiver sets `QFLTL_SENDER_KEYS`
+//! (the sender sets `QFLTL_AUTH=1`). Without `QFLTL_SENDER_KEYS` the IP
+//! allow-list is the only sender check.
+//!
+//! This module keeps what both handshakes share: the identity seed store
+//! (DPAPI-wrapped on Windows), the pre-shared key loader, and the sealed
+//! datagrams that follow the handshake:
 //! ```text
-//! sender -> receiver : "PK_REQ"
-//! receiver -> sender : ML-KEM-768 public key (1184 B)
-//! sender checks fingerprint(pk) == pinned fingerprint, else aborts
-//! sender -> receiver : "CT" || Encaps(pk)            (1090 B)
-//! both derive per-direction AES-256-GCM keys (HKDF, transcript-bound)
 //! counter 0            : metadata (name, size, chunk size), sealed
 //! counter 1..=N        : file chunk idx = counter - 1, sealed
-//! counter 2^63 + seq   : control (META_ACK, END_TRANSFER, END_ACK), sealed
+//! counter 2^63 + seq   : control (META_ACK, END_TRANSFER, END_ACK, NACK,
+//!                        progress), sealed
 //! ```
 //! Chunks carry their own index, so out-of-order delivery across lanes
 //! lands at the right offset, and a duplicate or replayed chunk is dropped
-//! by the receiver's bitmap. Receiver identity is pinned by fingerprint;
-//! sender authentication is the receiver's IP allow-list (use ductei-sync's
-//! v3 mutual handshake when sender identity must be cryptographic).
+//! by the receiver's bitmap.
+//!
+//! The ML-KEM-768-only handshakes below ([`sender_begin`] /
+//! [`receiver_accept`], and the mutual [`auth_sender_begin`] /
+//! [`auth_receiver_accept`] pair) are kept for reference and their tests;
+//! the blast tools no longer accept them and name an old peer that uses them
+//! ([`crate::blast_hybrid::legacy_handshake`]).
 
 use crate::{encapsulate, fingerprint, keystore, DatagramChannel, KemKeypair, Role, PUBLIC_KEY_LEN};
 use std::sync::atomic::{AtomicU64, Ordering};

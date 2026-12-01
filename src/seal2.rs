@@ -138,8 +138,39 @@ impl HybridKeypair {
     }
 }
 
+/// HKDF-SHA384 over every secret and everything public, shared by the triple
+/// seal and the blast hybrid handshake ([`crate::blast_hybrid`]).
+///
+/// salt = SHA-384(`salt_label` || each of `salt_parts`), ikm = each of
+/// `ikm_parts` in order, then one expand per `(info, out)` pair. Callers pass
+/// fixed-length secrets only, so they cannot run into each other.
+pub(crate) fn hkdf384(
+    salt_label: &[u8],
+    salt_parts: &[&[u8]],
+    ikm_parts: &[&[u8]],
+    outputs: &mut [(&[u8], &mut [u8])],
+) -> Result<(), &'static str> {
+    let mut salt = Sha384::new();
+    salt.update(salt_label);
+    for part in salt_parts {
+        salt.update(part);
+    }
+    let salt = salt.finalize();
+    let mut ikm = Zeroizing::new(Vec::with_capacity(ikm_parts.iter().map(|p| p.len()).sum()));
+    for part in ikm_parts {
+        ikm.extend_from_slice(part);
+    }
+    let hk = Hkdf::<Sha384>::new(Some(&salt), &ikm[..]);
+    for (info, out) in outputs.iter_mut() {
+        hk.expand(info, out).map_err(|_| "hkdf expand failed")?;
+    }
+    Ok(())
+}
+
 /// Derive the one-time file key from every secret and everything public.
 /// Each secret has a fixed length, so the three cannot run into each other.
+/// Without a pre-shared key its 32 bytes are zero, exactly as format v2 was
+/// first written (pinned by `derive_key_bytes_are_pinned`).
 fn derive_key(
     header: &[u8],
     recipient_public: &[u8],
@@ -147,23 +178,84 @@ fn derive_key(
     ss_mlkem: &[u8; 32],
     psk: Option<&[u8; PSK_LEN]>,
 ) -> Result<Zeroizing<[u8; 32]>, &'static str> {
-    let mut salt = Sha384::new();
-    salt.update(b"qfltl seal v2 salt");
-    salt.update(header);
-    salt.update(recipient_public);
-    let salt = salt.finalize();
-
-    let mut ikm = Zeroizing::new([0u8; 32 + 32 + PSK_LEN]);
-    ikm[..32].copy_from_slice(ss_x25519);
-    ikm[32..64].copy_from_slice(ss_mlkem);
-    if let Some(p) = psk {
-        ikm[64..].copy_from_slice(p);
-    }
-    let hk = Hkdf::<Sha384>::new(Some(&salt), &ikm[..]);
+    let no_psk = [0u8; PSK_LEN];
     let mut key = Zeroizing::new([0u8; 32]);
-    hk.expand(b"qfltl seal v2 aead key", &mut *key)
-        .map_err(|_| "hkdf expand failed")?;
+    hkdf384(
+        b"qfltl seal v2 salt",
+        &[header, recipient_public],
+        &[ss_x25519, ss_mlkem, psk.unwrap_or(&no_psk)],
+        &mut [(b"qfltl seal v2 aead key", &mut key[..])],
+    )?;
     Ok(key)
+}
+
+/// X25519 with a check that the result is not the all-zero value a weak
+/// (low-order) peer point produces.
+pub(crate) fn x25519(
+    secret: &StaticSecret,
+    peer: &[u8; 32],
+) -> Result<Zeroizing<[u8; 32]>, &'static str> {
+    let ss = secret.diffie_hellman(&XPublic::from(*peer));
+    if !ss.was_contributory() {
+        return Err("peer X25519 key is a weak point; refusing it");
+    }
+    Ok(Zeroizing::new(*ss.as_bytes()))
+}
+
+/// A fresh one-time X25519 key and its public half.
+pub(crate) fn x25519_ephemeral() -> (StaticSecret, [u8; 32]) {
+    let mut raw = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut raw[..]);
+    let secret = StaticSecret::from(*raw);
+    let public = *XPublic::from(&secret).as_bytes();
+    (secret, public)
+}
+
+/// ML-KEM-1024 encapsulation to the KEM half of a v2 public key.
+pub fn mlkem1024_encapsulate(
+    public: &[u8],
+) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>), &'static str> {
+    if public.len() != PUBLIC_LEN {
+        return Err("not a hybrid public key (expected 1600 bytes)");
+    }
+    let kem_key = KemKey::<EncapsulationKey<MlKem1024>>::try_from(&public[X25519_LEN..])
+        .map_err(|_| "ML-KEM key has wrong length")?;
+    let ek = EncapsulationKey::<MlKem1024>::new(&kem_key).map_err(|_| "ML-KEM key is invalid")?;
+    let (ct, ss) = ek.encapsulate();
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&ss);
+    Ok((ct.to_vec(), out))
+}
+
+/// The X25519 half of a v2 public key.
+pub fn x25519_public_of(public: &[u8]) -> Result<[u8; 32], &'static str> {
+    if public.len() != PUBLIC_LEN {
+        return Err("not a hybrid public key (expected 1600 bytes)");
+    }
+    let mut x = [0u8; 32];
+    x.copy_from_slice(&public[..X25519_LEN]);
+    Ok(x)
+}
+
+impl HybridKeypair {
+    /// X25519 between this key's static half and a peer point.
+    pub fn x25519_with(&self, peer: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, &'static str> {
+        x25519(&self.x_secret, peer)
+    }
+
+    /// ML-KEM-1024 decapsulation with this key's KEM half.
+    pub fn mlkem_decapsulate(&self, ct: &[u8]) -> Result<Zeroizing<[u8; 32]>, &'static str> {
+        if ct.len() != MLKEM1024_CT_LEN {
+            return Err("ML-KEM-1024 ciphertext has the wrong length");
+        }
+        let ss = self
+            .kem
+            .decapsulate_slice(ct)
+            .map_err(|_| "ML-KEM decapsulation failed (bad ciphertext length)")?;
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&ss);
+        Ok(out)
+    }
 }
 
 /// The file key is used for exactly one message (a fresh one-time X25519 key
@@ -294,6 +386,20 @@ pub fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pins the exact bytes derive_key produced before it was moved onto the
+    /// shared [`hkdf384`] helper, so existing sealed files keep opening.
+    #[test]
+    fn derive_key_bytes_are_pinned() {
+        let header = [0x11u8; HEADER_LEN];
+        let public = [0x22u8; PUBLIC_LEN];
+        let (sx, sk, p) = ([0x33u8; 32], [0x44u8; 32], [0x55u8; 32]);
+        let hex = |k: &[u8]| k.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let without = derive_key(&header, &public, &sx, &sk, None).unwrap();
+        let with = derive_key(&header, &public, &sx, &sk, Some(&p)).unwrap();
+        assert_eq!(hex(&without[..]), "14d4ec0ca4f856a70868ad4b702793ce77bfb06970558eb8646a15b153ebfdbf");
+        assert_eq!(hex(&with[..]), "2c2db2996a36334334f5573b7213125044351e6239ab08450ad2acbbc92496d5");
+    }
 
     const PSK: [u8; 32] = [0x5a; 32];
 
