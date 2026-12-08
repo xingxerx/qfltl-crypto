@@ -1,8 +1,10 @@
 [package]
 name = "qfltl-crypto"
 version.workspace = true
+authors.workspace = true
+license.workspace = true
 edition.workspace = true
-description = "QFLTL post-quantum session crypto (ML-KEM-768 + HKDF-SHA256 + AES-256-GCM), standalone so it can be reused without the rest of qfltl-core."
+description = "QFLTL post-quantum crypto: hybrid X25519 + ML-KEM-1024 (seal v2, blast v2, hybrid stream) plus the older ML-KEM-768 session path, with HKDF and AES-256-GCM; standalone so it can be reused without the rest of qfltl-core."
 
 [dependencies]
 aes-gcm.workspace = true

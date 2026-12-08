@@ -1,7 +1,7 @@
 //! Post-quantum session crypto for QFLTL.
 //!
 //! Key encapsulation is ML-KEM-768 (NIST FIPS 203) via the maintained
-//! RustCrypto `ml-kem` crate. The Kyber-768 shared secret is run through
+//! RustCrypto `ml-kem` crate. The ML-KEM-768 shared secret is run through
 //! HKDF-SHA256 (domain-separated) to derive the AES-256-GCM key rather than
 //! being used raw, and the symmetric layer is AES-256-GCM.
 //!
@@ -15,6 +15,10 @@
 //! This replaced the unmaintained `pqc_kyber` crate (KyberSlash timing flaw,
 //! RUSTSEC-2023-0079) for the session path. The wire format of
 //! `EncryptedPayload` ([12-byte nonce][ciphertext]) is unchanged.
+//!
+//! This ML-KEM-768-only path is the older one (seal v1, blast v1, ductei-sync
+//! v3). New links and files use the hybrid X25519 + ML-KEM-1024 modules:
+//! [`seal2`], [`blast_hybrid`] and [`SecureChannel::from_hybrid`].
 
 use aes_gcm::{
     aead::{Aead, KeyInit},
@@ -244,11 +248,18 @@ impl QuantumSession {
     pub fn encrypt_payload(&self, data: &[u8]) -> Result<EncryptedPayload, &'static str> {
         // Claim a slot first, and never hand it back: a failed encryption still
         // counts, so the total can only be over-counted, never under-counted.
-        let claimed = self.encrypted.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-            (n < MAX_RANDOM_NONCE_MESSAGES).then_some(n + 1)
-        });
-        if claimed.is_err() {
-            return Err("random-nonce limit reached for this key (2^32 messages); start a new session");
+        // A plain compare-exchange loop: same behavior as `fetch_update`, which
+        // Rust 1.100 deprecated (renamed `try_update`), and it builds on older
+        // toolchains too.
+        let mut current = self.encrypted.load(Ordering::SeqCst);
+        loop {
+            if current >= MAX_RANDOM_NONCE_MESSAGES {
+                return Err("random-nonce limit reached for this key (2^32 messages); start a new session");
+            }
+            match self.encrypted.compare_exchange_weak(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
         }
         let key = Key::<Aes256Gcm>::from_slice(&self.aes_key);
         let cipher = Aes256Gcm::new(key);

@@ -534,7 +534,7 @@ pub fn parse_end(label: &[u8]) -> Option<u32> {
     }
     if label.len() == 6 && &label[..2] == END_ROUND_TAG {
         let r = u32::from_be_bytes(label[2..6].try_into().ok()?);
-        return (r >= 1 && r <= MAX_ROUND).then_some(r);
+        return (1..=MAX_ROUND).contains(&r).then_some(r);
     }
     None
 }
@@ -1001,6 +1001,9 @@ pub struct AuthAccept {
     pub channel: Option<DatagramChannel>,
 }
 
+// Every argument is a separate handshake input bound into the key; packing
+// them into a struct would only move the same eight values around.
+#[allow(clippy::too_many_arguments)]
 fn auth_channel(
     role: Role,
     ss1: &[u8; 32],
