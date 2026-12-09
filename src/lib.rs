@@ -38,6 +38,7 @@ pub mod keystore;
 pub mod seedbackup;
 pub mod seal;
 pub mod seal2;
+pub mod seal3;
 
 use zeroize::{Zeroize, Zeroizing};
 
