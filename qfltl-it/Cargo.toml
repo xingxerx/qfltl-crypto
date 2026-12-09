@@ -1,0 +1,16 @@
+[package]
+name = "qfltl-it"
+version = "0.2.0"
+edition = "2021"
+authors = ["xingxerx"]
+license = "MIT"
+description = "QFLTL information-theoretic fallback: Shamir secret sharing, one-time pad, and a one-time Wegman-Carter MAC. The mathematics needs no computational hardness assumption, but confidentiality is perfect only with a truly random pad used once, authentication has a bounded forgery probability (about (L+1)/2^128 per attempt for an L-block message), and the randomness here comes from the OS CSPRNG, so practical strength is that of the OS RNG. Standalone (like `ward`) so it can be built without the rest of the workspace."
+
+[dependencies]
+rand = "0.8"
+zeroize = { version = "1.7", features = ["derive"] }
+subtle = "2.6"
+sha2 = "0.10"
+
+[dev-dependencies]
+rand = "0.8"

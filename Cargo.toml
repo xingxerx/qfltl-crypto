@@ -1,29 +1,35 @@
+[workspace]
+members = [".", "qfltl-it"]
+resolver = "2"
+
 [package]
 name = "qfltl-crypto"
-version.workspace = true
-authors.workspace = true
-license.workspace = true
-edition.workspace = true
-description = "QFLTL post-quantum crypto: hybrid X25519 + ML-KEM-1024 (seal v2, blast v2, hybrid stream) plus the older ML-KEM-768 session path, with HKDF and AES-256-GCM; standalone so it can be reused without the rest of qfltl-core."
+version = "0.2.0"
+authors = ["xingxerx"]
+license = "Apache-2.0"
+edition = "2021"
+repository = "https://github.com/xingxerx/qfltl-crypto"
+readme = "README.md"
+description = "QFLTL post-quantum crypto: hybrid X25519 + ML-KEM-1024 (seal v2, blast v2, hybrid stream) plus the older ML-KEM-768 session path, with HKDF and AES-256-GCM; standalone so it can be reused on its own."
 
 # zstd is only for the qfltl-seal tool (`seal --zstd`), so the library and the
-# crates that depend on it (DUCTEI, atrium-mcp, qfltl-pd) never pull it in.
-# Build the tool with: cargo build --release -p qfltl-crypto --bin qfltl-seal --features zstd
+# crates that depend on it never pull it in.
+# Build the tool with: cargo build --release --bin qfltl-seal --features zstd
 [features]
 default = []
 zstd = ["dep:zstd"]
 
 [dependencies]
 zstd = { version = "0.13", optional = true }
-aes-gcm.workspace = true
-ml-kem = { workspace = true, features = ["zeroize"] }
-hkdf.workspace = true
-sha2.workspace = true
-rand.workspace = true
-zeroize.workspace = true
+aes-gcm = "0.10"
+ml-kem = { version = "0.3.3", features = ["getrandom", "zeroize"] }
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+zeroize = { version = "1.7", features = ["derive"] }
 # Classical leg of the triple seal (src/seal2.rs).
 x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
-qfltl-it = { path = "../qfltl-it" }
+qfltl-it = { path = "qfltl-it" }
 
 # Windows DPAPI for secrets at rest (src/keystore.rs). Same crate, version and
 # features as ductei-sync / ductei-mcp, so a combined build resolves to one copy.
